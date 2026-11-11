@@ -33,6 +33,21 @@ def test_링크_하이픈_없는_ID와_제목_페이지네이션():
     assert post.calls[1][1]["start_cursor"] == "c1"  # 두 번째 요청은 다음 페이지
 
 
+def test_지원자_페이지와_그_하위는_제외():
+    def child(pid, title, parent):
+        return {**page(pid, title), "parent": {"type": "page_id", "page_id": parent}}
+    post = fake_post({"/search": [{"results": [
+        page("1" * 32, "부원 관리"),
+        page("2" * 32, "지원자 관리"),                 # 민감 키워드
+        child("3" * 32, "1번 질문 정리", "2" * 32),     # 민감 페이지의 하위
+        child("4" * 32, "홍길동", "1" * 32),            # 사람 이름 형태
+        child("5" * 32, "상벌점", "1" * 32),            # 정상 하위
+    ], "has_more": False}]})
+    links = fetch_links(post)
+    assert sorted(links["title"]) == ["부원 관리", "상벌점"]
+    assert links.attrs["dropped"] == 3
+
+
 def test_일정_하루짜리와_기간_날짜없음():
     post = fake_post({"/databases/db1/query": [{"results": [
         page("p1", "서류 모집", 날짜={"type": "date", "date": {"start": "2026-08-17", "end": "2026-08-28"}}),

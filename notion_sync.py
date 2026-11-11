@@ -10,12 +10,14 @@ python notion_sync.py
   NOTION_SCHEDULE_DB=<32자리 ID>      # 일정 데이터베이스 URL의 ID
   NOTION_DATE_PROP=날짜               # (선택) 일정 DB의 날짜 속성 이름, 기본 "날짜"
 노션에서 공유할 페이지마다 ··· → 연결(Connections) → 이 Integration 추가. 공유하지 않은 페이지는 API로 보이지 않습니다.
+상위 페이지에 연결하면 하위 전체(지원자 페이지 포함)가 공유되므로, 필요한 페이지에만 연결하는 것이 안전합니다.
 * 가져오는 것은 페이지 제목과 일정뿐, 본문은 읽지 않습니다.
 """
-import json, os, urllib.request
+import json, os, re, urllib.request
 from pathlib import Path
 import pandas as pd
 from dotenv import load_dotenv
+from parse_kakao import SURNAMES
 
 API = "https://api.notion.com/v1"
 VERSION = "2022-06-28"  # 데이터베이스 query를 그대로 쓰는 버전
@@ -53,9 +55,50 @@ def title_of(obj):
     return ""
 
 
+# 첫 실행에서 지원자 개인 페이지(이름이 제목) 130개, "지원자별 코멘트"·"합격자 명단" 등 74개가 함께 공유됨
+# → 이런 제목과 그 하위 페이지는 저장하지 않음 (검색 결과에 지원자 이름이 뜨지 않게)
+SENSITIVE = re.compile(r"지원자|면접|합격|평가|명단|코멘트|계좌|연락처|전화|학번|이메일|개인|닉네임")
+NAME_LIKE = re.compile(r"[가-힣]{2,4}")
+NAME_TOKEN = re.compile(r"(?<![가-힣])[가-힣]{3}(?![가-힣])")  # "닉네임/홍길동"처럼 섞인 실명
+
+
+def known_names():
+    p = Path("data/names.txt")  # 마스킹에 쓰는 이름 목록 (로컬 전용)
+    return [l.strip() for l in p.read_text(encoding="utf-8").splitlines()
+            if l.strip() and not l.startswith("#")] if p.exists() else []
+
+
+NAMES = known_names()
+
+
+def is_sensitive_title(title):
+    if SENSITIVE.search(title) or any(n in title for n in NAMES):
+        return True
+    if NAME_LIKE.fullmatch(title) and title[0] in SURNAMES:
+        return True
+    # 성씨로 시작하는 3글자 낱말이 있으면 실명일 수 있으므로 제외 (일부 일반 낱말도 빠지지만 개인정보 우선)
+    return any(t[0] in SURNAMES for t in NAME_TOKEN.findall(title))
+
+
+def parent_id(obj):
+    p = obj.get("parent", {})
+    return (p.get("page_id") or p.get("database_id") or "").replace("-", "") or None
+
+
 def fetch_links(post):
-    rows = [(o["id"].replace("-", ""), title_of(o)) for o in paginate(post, "/search", {})]  # URL 속 ID는 하이픈 없음
-    return pd.DataFrame([r for r in rows if r[1]], columns=["page_id", "title"]).drop_duplicates("page_id")
+    objs = {o["id"].replace("-", ""): o for o in paginate(post, "/search", {})}  # URL 속 ID는 하이픈 없음
+    titles = {pid: title_of(o) for pid, o in objs.items()}
+
+    def blocked(pid, depth=0):
+        """자기 자신이나 상위 페이지 중 하나라도 민감하면 제외 (상위는 공유된 범위 안에서만 따라감)"""
+        if pid is None or pid not in objs or depth > 20:
+            return False
+        return is_sensitive_title(titles[pid]) or blocked(parent_id(objs[pid]), depth + 1)
+
+    rows = [(pid, t) for pid, t in titles.items() if t and not blocked(pid)]
+    df = pd.DataFrame(rows, columns=["page_id", "title"]).drop_duplicates("page_id")
+    df.attrs["dropped"] = sum(1 for pid, t in titles.items() if t and blocked(pid))
+    return df
 
 
 def fetch_schedule(post, db_id, date_prop="날짜"):
@@ -75,7 +118,7 @@ def main():
     Path("data/notion").mkdir(parents=True, exist_ok=True)
     links = fetch_links(post)
     links.to_csv("data/notion/links.csv", index=False)
-    msg = f"links.csv: {len(links)}개"
+    msg = f"links.csv: {len(links)}개 (민감 페이지와 그 하위 {links.attrs['dropped']}개 제외)"
     if db := os.getenv("NOTION_SCHEDULE_DB"):
         sched = fetch_schedule(post, db, os.getenv("NOTION_DATE_PROP", "날짜"))
         sched.to_csv("data/notion/schedule.csv", index=False)
