@@ -13,7 +13,7 @@ python notion_sync.py
 상위 페이지에 연결하면 하위 전체(지원자 페이지 포함)가 공유되므로, 필요한 페이지에만 연결하는 것이 안전합니다.
 * 가져오는 것은 페이지 제목과 일정뿐, 본문은 읽지 않습니다.
 """
-import json, os, re, urllib.request
+import json, os, re, urllib.error, urllib.request
 from pathlib import Path
 import pandas as pd
 from dotenv import load_dotenv
@@ -120,7 +120,14 @@ def main():
     links.to_csv("data/notion/links.csv", index=False)
     msg = f"links.csv: {len(links)}개 (민감 페이지와 그 하위 {links.attrs['dropped']}개 제외)"
     if db := os.getenv("NOTION_SCHEDULE_DB"):
-        sched = fetch_schedule(post, db, os.getenv("NOTION_DATE_PROP", "날짜"))
+        try:
+            sched = fetch_schedule(post, db, os.getenv("NOTION_DATE_PROP", "날짜"))
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            # 노션은 Integration에 공유되지 않은 DB도 404로 응답함
+            raise SystemExit(f"{msg}\n일정 DB({db})를 찾을 수 없습니다. 노션에서 일정 DB의 ··· → 연결에 "
+                             "Integration을 추가했는지, NOTION_SCHEDULE_DB가 맞는지 확인하세요. (schedule.csv는 그대로 둠)")
         sched.to_csv("data/notion/schedule.csv", index=False)
         msg += f", schedule.csv: {len(sched)}개"
     print(msg)
