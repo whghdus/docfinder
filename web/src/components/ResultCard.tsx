@@ -26,12 +26,17 @@ export default function ResultCard({ result: r }: { result: SearchResult }) {
         <span className="ml-auto text-xs text-gray-400">{r.timestamp}</span>
       </div>
       <div className="mt-2 space-y-1 text-sm">
-        {r.location_url && (
+        {r.links.length > 0 && (
           <p>
             링크:{" "}
-            <a className="text-blue-600 underline" href={r.location_url} target="_blank" rel="noreferrer">
-              {r.link_label ?? r.location_url}
-            </a>
+            {r.links.map((l, i) => (
+              <span key={l.url}>
+                {i > 0 && " · "}
+                <a className="break-all text-blue-600 underline" href={l.url} target="_blank" rel="noreferrer">
+                  {l.label ?? l.url}
+                </a>
+              </span>
+            ))}
           </p>
         )}
         {r.location_hint && <p>위치: {r.location_hint}</p>}
