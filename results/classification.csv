@@ -1,0 +1,4 @@
+﻿method,n,precision,recall,f1,accuracy,latency_ms
+규칙,98,0.844,0.667,0.745,0.735,0.001
+LLM zero-shot,98,0.794,0.474,0.593,0.622,4219.817
+PyTorch (KoELECTRA-small),98,0.84,0.368,0.512,0.592,18.69
