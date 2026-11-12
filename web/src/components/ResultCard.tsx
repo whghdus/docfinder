@@ -43,6 +43,7 @@ export default function ResultCard({ result: r }: { result: SearchResult }) {
             ))}
           </p>
         )}
+        {r.link_purpose && <p className="text-gray-600">↳ {r.link_purpose}</p>}
         {r.location_hint && <p>위치: {r.location_hint}</p>}
         {r.due_date && <p className="text-red-600">마감: {r.due_date}</p>}
         {r.key_info && !repeats(r.key_info, r.snippet) && <p>{r.key_info}</p>}

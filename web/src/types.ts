@@ -12,6 +12,9 @@ export interface SearchResult {
   location_hint: string | null;
   due_date: string | null; // YYYY-MM-DD
   key_info: string | null;
+  keywords: string | null; // LLM 검색 핵심어 (공백 구분)
+  link_purpose: string | null; // 링크가 무슨 자료인지 (앞뒤 대화로 LLM이 유추)
+  link_desc: string | null; // 링크 주소 종류 설명 (검색용)
   snippet: string; // 카톡은 원문 앞 120자, 노션은 질문 낱말이 나오는 줄부터 120자
   links: { url: string; label: string | null }[]; // 원문의 모든 링크 (대표 링크 location_url 포함)
   score: number;

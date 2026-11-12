@@ -4,6 +4,7 @@ python compare.py → results/
   extraction_accuracy.csv : 추출 필드별 정확도 (정답 양성 메시지 기준)
   date_crosscheck.csv     : 추출한 마감일을 노션 일정과 대조 (일치 / 불일치 / 해당 없음)
   search.csv              : 검색 질문 15개 Top-1 / Top-3 적중
+  search_ablation.csv     : 검색 개선 단계별 Top-1 / Top-3
 """
 import sqlite3
 from pathlib import Path
@@ -85,16 +86,43 @@ def date_crosscheck(test):
     return pd.DataFrame(rows)
 
 
-def search_eval():
+def same_content(answers):
+    """정답 메시지와 내용이 거의 같은 메시지(같은 링크·공지를 다시 올린 것)도 정답으로 침
+    정답 id는 test 98건에서만 골랐는데, 카톡 전체를 색인하자 같은 디스코드 링크를 이틀 뒤 다시 올린
+    메시지(277 → 297)가 1위에 와도 오답 처리됐음"""
+    from app import DB
+    from parse_kakao import similarity
+    with sqlite3.connect(DB) as con:
+        texts = dict(con.execute("SELECT id, text FROM docs WHERE source = 'kakao'").fetchall())
+    base = [texts[a] for a in answers if a in texts]
+    return answers | {i for i, t in texts.items() if any(similarity(t[:300], b[:300]) >= 0.8 for b in base)}
+
+
+def search_eval(features=None):
     from app import search
     q = pd.read_csv("data/queries.csv", encoding="utf-8-sig")
     rows = []
     for r in q.itertuples():
-        answers = {int(x) for x in str(r.answer_ids).split(";")}
-        top = [d["id"] for d in search(r.query, k=3)]
+        answers = same_content({int(x) for x in str(r.answer_ids).split(";")})
+        top = [d["id"] for d in search(r.query, k=3, features=features)]
         rows.append({"query": r.query, "answers": r.answer_ids, "top3": ";".join(map(str, top)),
                      "top1_hit": int(bool(top[:1]) and top[0] in answers),
                      "top3_hit": int(bool(answers & set(top)))})
+    return pd.DataFrame(rows)
+
+
+# 검색 개선 후보를 하나씩 켜 보며 Top-k 변화를 잼. 효과가 있던 링크 주소 설명을 기준으로 나머지를 하나씩 더함
+STEPS = [("기본 (원문 + 추출 필드)", set()), ("+ 링크 주소 설명", {"link_desc"})] + [
+    (f"링크 주소 설명 + {name}", {"link_desc", f}) for name, f in [
+        ("LLM 링크 목적", "link_purpose"), ("LLM 핵심어", "keywords"), ("필드 60% / 원문 40%", "weighted"),
+        ("질문 군더더기 제거", "stopwords"), ("중복 결과 묶기", "dedup")]] + [("채택 (app.FEATURES)", None)]
+
+
+def search_ablation():
+    rows = []
+    for name, feats in STEPS:
+        s = search_eval(feats)
+        rows.append({"step": name, "top1": round(s.top1_hit.mean(), 3), "top3": round(s.top3_hit.mean(), 3)})
     return pd.DataFrame(rows)
 
 
@@ -113,3 +141,4 @@ if __name__ == "__main__":
     s = search_eval()
     save(s, "search")
     print(f"Top-1 {s.top1_hit.mean():.3f}, Top-3 {s.top3_hit.mean():.3f} (질문 {len(s)}개)")
+    save(search_ablation(), "search_ablation")

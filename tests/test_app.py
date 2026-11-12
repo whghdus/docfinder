@@ -35,7 +35,8 @@ def test_조사가_붙은_질문도_2gram으로_찾음(client):
 def test_검색_응답_형식(client):
     r = client.get("/search", params={"q": "회의"}).json()[0]
     expected = {"id", "timestamp", "project_name", "file_type", "location_url", "link_label",
-                "location_hint", "due_date", "key_info", "snippet", "score", "links", "source"}
+                "location_hint", "due_date", "key_info", "snippet", "score", "links", "source",
+                "keywords", "link_purpose", "link_desc"}
     assert set(r) == expected  # web/src/types.ts의 SearchResult와 같아야 함
     assert len(r["snippet"]) <= 120
 
@@ -59,7 +60,8 @@ def test_수정_요청_형식_오류는_422(client):
 def test_노션_URL은_페이지_이름_없으면_도메인():
     titles = {"b" * 32: "회의록"}
     assert app_module.link_label(f"https://www.notion.so/ws/Title-{'b' * 32}?source=copy_link", titles) == "회의록"
-    assert app_module.link_label("https://forms.gle/abc", titles) == "forms.gle"
+    assert app_module.link_label("https://forms.gle/abc", titles) == "구글폼"  # 주소 종류 이름
+    assert app_module.link_label("https://example.com/x", titles) == "example.com"
     assert app_module.link_label(None, titles) is None
 
 
