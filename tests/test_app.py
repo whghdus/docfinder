@@ -35,7 +35,7 @@ def test_조사가_붙은_질문도_2gram으로_찾음(client):
 def test_검색_응답_형식(client):
     r = client.get("/search", params={"q": "회의"}).json()[0]
     expected = {"id", "timestamp", "project_name", "file_type", "location_url", "link_label",
-                "location_hint", "due_date", "key_info", "snippet", "score"}
+                "location_hint", "due_date", "key_info", "snippet", "score", "links"}
     assert set(r) == expected  # web/src/types.ts의 SearchResult와 같아야 함
     assert len(r["snippet"]) <= 120
 

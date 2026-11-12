@@ -13,7 +13,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from parse_kakao import bigrams
+from parse_kakao import URL, bigrams
 
 DB = "docfinder.db"
 NOTION_ID = re.compile(r"([0-9a-f]{32})(?:[?#]|$)")
@@ -40,8 +40,13 @@ def build_db():
     df = df[df["is_relevant"] == 1]
     titles = load_titles()
     df["link_label"] = df["location_url"].map(lambda u: link_label(u if isinstance(u, str) else None, titles))
+    # 대표 링크(location_url)는 하나뿐이라, 링크가 여러 개인 공고(인스타·노션·지원폼 등)는 나머지가 안 보였음
+    # → 원문의 모든 링크를 [{url, label}] JSON으로 따로 저장해 화면에 전부 보여 줌
+    df["links"] = df["text"].map(lambda t: json.dumps(
+        [{"url": u, "label": link_label(u, titles)} for u in dict.fromkeys(URL.findall(t))], ensure_ascii=False))
+    df.loc[df["location_hint"].fillna("").str.contains("http"), "location_hint"] = None  # extract.clean과 같은 규칙
     cols = ["id", "timestamp", "text", "project_name", "file_type", "location_url", "link_label",
-            "location_hint", "due_date", "key_info"]
+            "location_hint", "due_date", "key_info", "links"]
     with sqlite3.connect(DB) as con:
         df[cols].to_sql("docs", con, if_exists="replace", index=False)
     print(f"{len(df)}건 → {DB} (링크 {df.location_url.notna().sum()}개 중 노션 이름 매칭 "
@@ -73,7 +78,7 @@ def api_search(q: str, k: int = 10):
     out = []
     for d in search(q, k):
         text = d.pop("text")  # pop을 먼저 해야 원문 전체가 응답에 섞이지 않음 (pytest로 발견)
-        out.append({**d, "snippet": text[:120]})
+        out.append({**d, "snippet": text[:120], "links": json.loads(d.pop("links", None) or "[]")})
     return out
 
 
