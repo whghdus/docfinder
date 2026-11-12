@@ -57,3 +57,33 @@ def test_일정_하루짜리와_기간_날짜없음():
     sched = fetch_schedule(post, "db1")
     assert list(sched.itertuples(index=False, name=None)) == [("서류 모집", "2026-08-17", "2026-08-28"),
                                                               ("OT", "2026-09-11", "2026-09-11")]
+
+
+def test_본문은_멘션을_멤버로_표는_칸을_잇고_하위페이지는_건너뜀():
+    from notion_sync import block_texts
+
+    def para(text, **extra):
+        return {"type": "paragraph", "id": "x", "has_children": False,
+                "paragraph": {"rich_text": [{"type": "text", "plain_text": text}]}, **extra}
+    tree = {
+        "/blocks/root/children?page_size=100": {"results": [
+            {"type": "paragraph", "id": "m", "has_children": False, "paragraph": {"rich_text": [
+                {"type": "mention", "mention": {"type": "user"}, "plain_text": "@홍길동"},
+                {"type": "text", "plain_text": " 확인 부탁"}]}},
+            {"type": "table", "id": "tbl", "has_children": True, "table": {}},
+            {"type": "child_page", "id": "sub", "has_children": True, "child_page": {"title": "하위"}},
+        ], "has_more": False},
+        "/blocks/tbl/children?page_size=100": {"results": [
+            {"type": "table_row", "id": "r1", "has_children": False,
+             "table_row": {"cells": [[{"plain_text": "벌점"}], [{"plain_text": "지각"}]]}},
+        ], "has_more": False},
+    }
+    texts = block_texts(lambda path: tree[path], "root")
+    assert texts == ["@멤버 확인 부탁", "벌점 | 지각"]  # 실명 멘션 제거, 하위 페이지(sub)는 요청 안 함
+
+
+def test_노션_마스킹은_일반_낱말을_깨지_않음():
+    from notion_sync import mask_notion
+    names = {"홍길동": "멤버1", "길동": "멤버1", "지원": "멤버2", "김지원": "멤버2"}
+    out = mask_notion("홍길동 회장입니다. 지원해주셔서 감사합니다. ex) 이지원 확인했습니다. 지원님 010-1234-5678", names)
+    assert out == "멤버1 회장입니다. 지원해주셔서 감사합니다. ex) 멤버2 확인했습니다. 멤버2님 [전화번호]"

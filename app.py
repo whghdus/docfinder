@@ -45,12 +45,29 @@ def build_db():
     df["links"] = df["text"].map(lambda t: json.dumps(
         [{"url": u, "label": link_label(u, titles)} for u in dict.fromkeys(URL.findall(t))], ensure_ascii=False))
     df.loc[df["location_hint"].fillna("").str.contains("http"), "location_hint"] = None  # extract.clean과 같은 규칙
-    cols = ["id", "timestamp", "text", "project_name", "file_type", "location_url", "link_label",
+    df["source"] = "kakao"
+    notion = load_notion_pages()
+    cols = ["id", "source", "timestamp", "text", "project_name", "file_type", "location_url", "link_label",
             "location_hint", "due_date", "key_info", "links"]
     with sqlite3.connect(DB) as con:
-        df[cols].to_sql("docs", con, if_exists="replace", index=False)
-    print(f"{len(df)}건 → {DB} (링크 {df.location_url.notna().sum()}개 중 노션 이름 매칭 "
-          f"{df.link_label.isin(titles.values()).sum()}개)")
+        pd.concat([df, notion])[cols].to_sql("docs", con, if_exists="replace", index=False)
+    print(f"카톡 {len(df)}건 + 노션 {len(notion)}건(본문 있음 {(notion.text.str.len() > 0).sum()}) → {DB} "
+          f"(카톡 링크 {df.location_url.notna().sum()}개 중 노션 이름 매칭 {df.link_label.isin(titles.values()).sum()}개)")
+
+
+def load_notion_pages():
+    """notion_sync.py가 만든 pages.csv(마스킹된 본문) → 카톡 메시지와 같은 칸으로 맞춤
+    id는 카톡 id와 겹치지 않게 음수, 정정(POST /correction) 대상은 아님"""
+    p = Path("data/notion/pages.csv")
+    if not p.exists():
+        return pd.DataFrame(columns=["id", "source", "text"])
+    pg = pd.read_csv(p).fillna({"text": ""})
+    return pd.DataFrame({
+        "id": [-(i + 1) for i in range(len(pg))], "source": "notion", "timestamp": pg["edited"],
+        "text": pg["text"], "project_name": pg["title"], "file_type": "노션", "location_url": pg["url"],
+        "link_label": pg["title"], "location_hint": None, "due_date": None, "key_info": None,
+        "links": [json.dumps([{"url": u, "label": t}], ensure_ascii=False) for u, t in zip(pg["url"], pg["title"])],
+    })
 
 
 def search(q, k=10):
@@ -60,10 +77,17 @@ def search(q, k=10):
     qg = bigrams(q)
     if not qg:
         return []
+    def hit(s):
+        return len(qg & bigrams(s)) / len(qg)  # 질문 2-gram 중 문서에 있는 비율
+
     for d in docs:
+        if d.get("source") == "notion":
+            # 노션 본문은 수천 자라 아무 질문에나 2-gram이 다 들어 있음 → 제목 60% + 본문 40%로 점수 상한을 둠
+            d["score"] = round(0.6 * hit(d["project_name"]) + 0.4 * hit(d["text"] or ""), 3)
+            continue
         # 원문 + 추출 필드 + 노션 페이지 이름을 합쳐서 2-gram 집합을 만듦
         hay = " ".join(str(d[c]) for c in ["text", "project_name", "key_info", "location_hint", "link_label"] if d[c])
-        d["score"] = round(len(qg & bigrams(hay)) / len(qg), 3)  # 질문 2-gram 중 문서에 있는 비율
+        d["score"] = round(hit(hay), 3)
     docs = [d for d in docs if d["score"] > 0]
     docs.sort(key=lambda d: (d["score"], d["timestamp"]), reverse=True)  # 점수가 같으면 최신 메시지 먼저
     return docs[:k]
@@ -73,12 +97,22 @@ app = FastAPI()
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173"], allow_methods=["*"], allow_headers=["*"])
 
 
+def snippet(text, q, n=120):
+    """카톡 메시지는 앞부분, 긴 노션 본문은 질문 낱말이 처음 나오는 줄부터 보여 줌"""
+    if len(text) <= n:
+        return text
+    pos = min((i for w in q.split() if len(w) >= 2 and (i := text.find(w[:2])) >= 0), default=0)
+    start = text.rfind("\n", 0, pos) + 1 if pos else 0
+    return "…" + text[start:start + n - 1] if start else text[:n]
+
+
 @app.get("/search")
 def api_search(q: str, k: int = 10):
     out = []
     for d in search(q, k):
-        text = d.pop("text")  # pop을 먼저 해야 원문 전체가 응답에 섞이지 않음 (pytest로 발견)
-        out.append({**d, "snippet": text[:120], "links": json.loads(d.pop("links", None) or "[]")})
+        text = d.pop("text") or ""  # pop을 먼저 해야 원문 전체가 응답에 섞이지 않음 (pytest로 발견)
+        links = json.loads(d.pop("links", None) or "[]")
+        out.append({**d, "source": d.get("source") or "kakao", "snippet": snippet(text, q), "links": links})
     return out
 
 
