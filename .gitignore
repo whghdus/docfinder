@@ -26,3 +26,4 @@ data/queries_ref.csv
 results/index_all.csv
 results/index_cache.jsonl
 results/index_all.log
+results/clf_cache.jsonl

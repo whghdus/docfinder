@@ -2,7 +2,9 @@
 python index_all.py
 
 지금까지 검색 DB는 정답을 단 test 98건 중 양성 57건뿐이었음 → 실제로 쓰려면 대화 전체가 필요
-1) 규칙 분류기(classify.rule_predict, test F1 0.745)로 마스킹된 카톡 전체에서 자료 공유 메시지 고르기
+1) 분류: 규칙 OR LLM zero-shot (test 98건에서 규칙 F1 0.745 / 재현율 0.667, 둘 중 하나만 맞아도 양성이면 F1 0.789 / 재현율 0.754)
+   규칙만 쓰면 검색 정답 메시지 2개가 색인에 없었음 → 규칙이 놓친 10자 이상 메시지만 LLM으로 다시 봄
+   (10자 미만은 "넵", "ㅋㅋ" 같은 대답이 대부분이고, test 음성 후보도 10자 이상에서 뽑았음)
 2) 필드 추출: test 98건은 results/extraction.csv를 재사용, 나머지만 extract.py로 새로 추출
 3) LLM 보강 (앞뒤 대화를 같이 줌)
    - keywords: 검색용 핵심어. "넵", "감사합니다" 같은 말은 빠지므로 검색에 덜 걸림
@@ -19,6 +21,7 @@ from classify import rule_predict
 from parse_kakao import URL
 
 CACHE = Path("results/index_cache.jsonl")
+CLF_CACHE = Path("results/clf_cache.jsonl")  # LLM 분류 결과 (id, pred)
 OUT = "results/index_all.csv"
 
 PROMPT = """대학 동아리 운영진 단톡방의 메시지 하나와 그 앞뒤 대화입니다.
@@ -70,11 +73,30 @@ def load_cache():
     return {r["id"]: r for r in map(json.loads, CACHE.read_text(encoding="utf-8").splitlines())}
 
 
+def classify_all(kakao):
+    from classify import llm_predict_one
+    rule = pd.Series(rule_predict(kakao["text"].tolist()), index=kakao.index)
+    cache = {}
+    if CLF_CACHE.exists():
+        cache = {r["id"]: r["pred"] for r in map(json.loads, CLF_CACHE.read_text(encoding="utf-8").splitlines())}
+    todo = kakao[(rule == 0) & (kakao["text"].str.len() >= 10) & ~kakao["id"].isin(cache)]
+    print(f"규칙 양성 {int(rule.sum())}건, LLM으로 다시 볼 메시지 {len(todo)}건 (캐시 {len(cache)}건, 건당 약 4초)")
+    with open(CLF_CACHE, "a", encoding="utf-8") as f:
+        for n, r in enumerate(todo.itertuples(), 1):
+            cache[r.id] = llm_predict_one(r.text)
+            f.write(json.dumps({"id": int(r.id), "pred": cache[r.id]}) + "\n")
+            f.flush()
+            print(f"\r분류 {n}/{len(todo)}", end="", file=sys.stderr)
+    print(file=sys.stderr)
+    llm = kakao["id"].map(cache).fillna(0).astype(int)
+    print(f"LLM이 추가로 고른 메시지 {int(((rule == 0) & (llm == 1)).sum())}건")
+    return (rule == 1) | (llm == 1)
+
+
 def main():
     kakao = pd.read_csv("data/masked/kakao.csv")  # id, timestamp, sender(멤버N), text
-    kakao["pred"] = rule_predict(kakao["text"].tolist())
-    picked = kakao[kakao["pred"] == 1]
-    print(f"규칙 분류: {len(kakao)}건 중 {len(picked)}건 자료 공유로 판단")
+    picked = kakao[classify_all(kakao)]
+    print(f"분류: {len(kakao)}건 중 {len(picked)}건 자료 공유로 판단")
 
     # 2) 추출: test에서 이미 뽑은 건 재사용
     done = pd.read_csv("results/extraction.csv", encoding="utf-8-sig")
