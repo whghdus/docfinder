@@ -60,7 +60,7 @@ def test_수정_요청_형식_오류는_422(client):
 def test_노션_URL은_페이지_이름_없으면_도메인():
     titles = {"b" * 32: "회의록"}
     assert app_module.link_label(f"https://www.notion.so/ws/Title-{'b' * 32}?source=copy_link", titles) == "회의록"
-    assert app_module.link_label("https://forms.gle/abc", titles) == "구글폼"  # 주소 종류 이름
+    assert app_module.link_label("https://forms.gle/abc", titles) == "구글폼"
     assert app_module.link_label("https://example.com/x", titles) == "example.com"
     assert app_module.link_label(None, titles) is None
 
@@ -73,5 +73,5 @@ def test_노션_본문만_겹치면_점수가_제목_일치보다_낮음(client)
                     "(-1, 'notion', '2026-09-05 10:00', '상벌점 기준은 아래와 같습니다\n지각 시 벌점 1점', '운영 규칙', '노션')")
     r = client.get("/search", params={"q": "상벌점 지각"}).json()
     notion = next(d for d in r if d["source"] == "notion")
-    assert notion["score"] <= 0.4  # 본문만 일치하면 상한 0.4 (긴 본문이 모든 질문 1위를 차지하지 않게)
+    assert notion["score"] <= 0.4  # 본문만 겹치면 0.4가 상한
     assert notion["links"] == [] and len(notion["snippet"]) <= 120

@@ -1,10 +1,11 @@
-"""실험 결과 집계 (PROJECT.md 6절 3일차). 모든 수치는 실제 실행 결과 파일에서 계산
-python compare.py → results/
+"""평가 결과 집계
+
+python compare.py -> results/
   classification.csv      : 규칙 / LLM / PyTorch 분류 Precision, Recall, F1, 건당 지연시간
   extraction_accuracy.csv : 추출 필드별 정확도 (정답 양성 메시지 기준)
   date_crosscheck.csv     : 추출한 마감일을 노션 일정과 대조 (일치 / 불일치 / 해당 없음)
   search.csv              : 검색 질문 15개 Top-1 / Top-3 적중
-  search_ablation.csv     : 검색 개선 단계별 Top-1 / Top-3
+  search_ablation.csv     : 검색 옵션별 Top-1 / Top-3
 """
 import sqlite3
 from pathlib import Path
@@ -52,10 +53,10 @@ def extraction_accuracy(test):
     for f in ["project_name", "file_type", "location_url", "due_date"]:
         g, p = m[f + "_gold"].map(norm), m[f + "_pred"].map(norm)
         has = g.notna()
-        row = {"field": f, "n": len(m), "accuracy": (g.fillna("∅") == p.fillna("∅")).mean(),  # 둘 다 비면 정답
+        row = {"field": f, "n": len(m), "accuracy": (g.fillna("∅") == p.fillna("∅")).mean(),
                "gold_filled": int(has.sum()),
                "acc_when_gold_filled": (g[has] == p[has]).mean() if has.any() else None,
-               "pred_filled_when_gold_empty": int((~has & p.notna()).sum())}  # 지어낸 값 수
+               "pred_filled_when_gold_empty": int((~has & p.notna()).sum())}
         if f == "project_name":
             row["partial_match"] = sum(similar(a, b) for a, b in zip(g, p)) / len(m)
         rows.append(row)
@@ -72,7 +73,7 @@ def date_crosscheck(test):
     rows = []
     for r in m.itertuples():
         hay = bigrams(f"{r.text} {r.project_name or ''}")
-        # 일정 이름의 2-gram 중 40% 이상이 메시지에 있으면 같은 일정을 말한다고 봄
+        # 일정 이름의 2-gram 40% 이상이 메시지에 있으면 같은 일정으로 본다
         cand = [s for s in sched.itertuples() if bigrams(s.name) and len(bigrams(s.name) & hay) / len(bigrams(s.name)) >= 0.4]
         if not cand:
             result, event, notion = "해당 없음", None, None
@@ -87,9 +88,7 @@ def date_crosscheck(test):
 
 
 def same_content(answers):
-    """정답 메시지와 내용이 거의 같은 메시지(같은 링크·공지를 다시 올린 것)도 정답으로 침
-    정답 id는 test 98건에서만 골랐는데, 카톡 전체를 색인하자 같은 디스코드 링크를 이틀 뒤 다시 올린
-    메시지(277 → 297)가 1위에 와도 오답 처리됐음"""
+    """정답과 내용이 거의 같은 메시지(같은 링크나 공지를 다시 올린 것)도 정답으로 친다."""
     from app import DB
     from parse_kakao import similarity
     with sqlite3.connect(DB) as con:
@@ -111,7 +110,7 @@ def search_eval(features=None):
     return pd.DataFrame(rows)
 
 
-# 검색 개선 후보를 하나씩 켜 보며 Top-k 변화를 잼. 효과가 있던 링크 주소 설명을 기준으로 나머지를 하나씩 더함
+# 링크 주소 설명을 기준으로 다른 옵션을 하나씩 더해 본다
 STEPS = [("기본 (원문 + 추출 필드)", set()), ("+ 링크 주소 설명", {"link_desc"})] + [
     (f"링크 주소 설명 + {name}", {"link_desc", f}) for name, f in [
         ("LLM 링크 목적", "link_purpose"), ("LLM 핵심어", "keywords"), ("필드 60% / 원문 40%", "weighted"),
