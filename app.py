@@ -70,7 +70,11 @@ app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173"], allo
 
 @app.get("/search")
 def api_search(q: str, k: int = 10):
-    return [{**d, "snippet": d.pop("text")[:120]} for d in search(q, k)]
+    out = []
+    for d in search(q, k):
+        text = d.pop("text")  # pop을 먼저 해야 원문 전체가 응답에 섞이지 않음 (pytest로 발견)
+        out.append({**d, "snippet": text[:120]})
+    return out
 
 
 class Correction(BaseModel):
