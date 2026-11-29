@@ -22,3 +22,4 @@ data/corrections.jsonl
 data/label_fix.csv
 data/queries_ref.csv
 *.tsbuildinfo
+.pytest_cache/

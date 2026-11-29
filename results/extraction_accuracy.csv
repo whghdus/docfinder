@@ -1,0 +1,5 @@
+﻿field,n,accuracy,gold_filled,acc_when_gold_filled,pred_filled_when_gold_empty,partial_match
+project_name,57,0.018,57,0.018,0,0.088
+file_type,57,0.404,57,0.404,0,
+location_url,57,0.982,5,0.8,0,
+due_date,57,0.842,12,0.667,5,

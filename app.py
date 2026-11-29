@@ -77,7 +77,7 @@ app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173"], allo
 def api_search(q: str, k: int = 10):
     out = []
     for d in search(q, k):
-        text = d.pop("text")  # pop을 먼저 해야 원문 전체가 응답에 섞이지 않음 (fix/search-response-text와 같은 수정)
+        text = d.pop("text")  # pop을 먼저 해야 원문 전체가 응답에 섞이지 않음 (pytest로 발견)
         out.append({**d, "snippet": text[:120], "links": json.loads(d.pop("links", None) or "[]")})
     return out
 
