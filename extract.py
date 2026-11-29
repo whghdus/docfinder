@@ -1,8 +1,9 @@
-"""자료 공유 메시지 → 구조화 필드 (PROJECT.md 4.2절)
-python extract.py : data/test.csv 100건 → results/extraction.csv
+"""자료 공유 메시지에서 필드 추출
 
-순서: ① 정규식으로 URL·절대 날짜 → ② LLM으로 문맥 필드(프로젝트명, 유형, 위치 힌트, 핵심 조건, 상대 날짜) → ③ Pandas 정제
-* 입력은 마스킹된 텍스트만. LLM 제공자는 .env (로컬 ollama면 PC 밖으로 안 나감)
+python extract.py   data/test.csv → results/extraction.csv
+
+URL과 절대 날짜는 정규식, 나머지(프로젝트명, 유형, 위치, 핵심 내용, 상대 날짜)는 LLM으로 뽑는다.
+LLM에는 마스킹된 텍스트만 넣는다.
 """
 import json, re, sys, time
 from datetime import date, timedelta
@@ -12,11 +13,10 @@ from parse_kakao import URL
 FILE_TYPES = ["공고", "공지", "회의", "설문/투표", "기타"]
 FIELDS = ["project_name", "file_type", "location_url", "location_hint", "due_date", "key_info"]
 WEEKDAYS = "월화수목금토일"
-# 절대 날짜: "10/1", "9월 11일" (URL을 지운 뒤에 찾음 → URL 속 숫자 오인 방지)
+# "10/1", "9월 11일". URL 속 숫자와 헷갈리지 않게 URL을 지운 뒤에 찾는다.
 DATE_SLASH = re.compile(r"(?<![\d/])(\d{1,2})/(\d{1,2})(?![\d/])")
 DATE_KOR = re.compile(r"(\d{1,2})월\s*(\d{1,2})일")
-# 1차 실행에서 LLM이 마감 없는 메시지("넵 가능합니다")에도 보낸 날짜를 채움(26건 중 14건)
-# → 본문에 마감 표현이 있을 때만 LLM 마감일을 인정
+# LLM이 마감이 없는 메시지에도 날짜를 채우는 경우가 많아서, 이런 표현이 있을 때만 LLM 마감일을 쓴다.
 DUE_CUE = re.compile(r"까지|마감|기한|오늘|내일|모레|이번\s*주|다음\s*주|[월화수목금토일]요일")
 
 PROMPT = """대학 동아리 운영진 단톡방 메시지에서 정보를 뽑아 JSON 하나로만 답하세요.
@@ -37,16 +37,15 @@ PROMPT = """대학 동아리 운영진 단톡방 메시지에서 정보를 뽑�
 
 
 def regex_fields(text, ts):
-    """URL과 절대 날짜는 정규식이 LLM보다 정확하고 빠르므로 먼저 뽑음"""
     urls = URL.findall(text)
     rest = URL.sub(" ", text)
     m = DATE_KOR.search(rest) or DATE_SLASH.search(rest)
     due = None
     if m and 1 <= int(m[1]) <= 12 and 1 <= int(m[2]) <= 31:
         try:
-            due = date(ts.year, int(m[1]), int(m[2])).isoformat()  # 연도는 메시지 날짜에서
+            due = date(ts.year, int(m[1]), int(m[2])).isoformat()
         except ValueError:
-            pass  # 2/30 같은 없는 날짜
+            pass  # 2/30처럼 없는 날짜
     return {"location_url": urls[0] if urls else None, "due_date": due}
 
 
@@ -54,21 +53,20 @@ def llm_fields(text, ts):
     from llm import ask
     reply = ask(PROMPT.format(day=ts.date(), weekday=WEEKDAYS[ts.weekday()], text=text))
     try:
-        return json.loads(reply[reply.find("{"): reply.rfind("}") + 1])  # 앞뒤 ```json 같은 군더더기 제거
+        return json.loads(reply[reply.find("{"): reply.rfind("}") + 1])
     except json.JSONDecodeError:
-        return {}  # 형식 오류는 전부 null 처리 (건수는 clean 뒤 통계로 확인)
+        return {}
 
 
 def clean(df):
-    """Pandas 정제: 빈 문자열/"null" → None, 유형은 5개 중 하나, 날짜는 형식·범위 검사"""
+    """빈 값 정리, 유형 검사, 마감일 형식·범위 검사"""
     for c in FIELDS:
         df[c] = df[c].map(lambda v: None if v is None or str(v).strip().lower() in ("", "null", "none", "nan")
                           else str(v).strip())
     df.loc[~df["file_type"].isin(FILE_TYPES), "file_type"] = None
-    # 위치 힌트는 "URL 없이 말로 설명한 경로"인데, 링크가 여러 개인 공고에서 LLM이 URL을 넣은 적이 있음 (1건)
-    # → 링크는 화면에 따로 전부 보여 주므로 힌트에서는 뺌
+    # 위치 힌트는 말로 설명한 경로만 남긴다 (링크는 따로 보여 줌)
     df.loc[df["location_hint"].fillna("").str.contains("http"), "location_hint"] = None
-    # LLM이 만든 마감일은 메시지 날짜 ~ 60일 뒤 범위만 인정 (작은 모델의 날짜 계산 실수 걸러냄)
+    # LLM 마감일은 메시지 날짜부터 60일 안쪽만 인정한다
     ts = pd.to_datetime(df["timestamp"]).dt.normalize()
     due = pd.to_datetime(df["due_date"], format="%Y-%m-%d", errors="coerce")
     bad = (df["due_src"] == "llm") & ~due.between(ts, ts + timedelta(days=60))
@@ -85,10 +83,10 @@ def extract(df):
         llm = llm_fields(r.text, ts)
         reg = regex_fields(r.text, ts)
         row = {"id": r.id, "timestamp": r.timestamp, **{c: llm.get(c) for c in FIELDS}}
-        row["location_url"] = reg["location_url"]  # URL은 정규식 값만 씀
+        row["location_url"] = reg["location_url"]
         llm_due = llm.get("due_date") if DUE_CUE.search(r.text) else None
         row["due_src"] = "regex" if reg["due_date"] else ("llm" if llm_due else None)
-        row["due_date"] = reg["due_date"] or llm_due  # 절대 날짜 우선, 없으면 LLM 상대 날짜
+        row["due_date"] = reg["due_date"] or llm_due
         row["llm_ok"] = bool(llm)
         row["latency_s"] = round(time.perf_counter() - t0, 2)
         rows.append(row)

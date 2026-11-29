@@ -23,3 +23,7 @@ data/label_fix.csv
 data/queries_ref.csv
 *.tsbuildinfo
 .pytest_cache/
+results/index_all.csv
+results/index_cache.jsonl
+results/index_all.log
+results/clf_cache.jsonl

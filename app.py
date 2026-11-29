@@ -1,8 +1,9 @@
-"""검색 API (PROJECT.md 5절)
-python app.py load   : results/extraction.csv + data/test.csv → docfinder.db (SQLite 한 파일)
-uvicorn app:app      : GET /search?q=, POST /correction (→ data/corrections.jsonl, 저장만)
+"""검색 API
 
-검색: 한국어는 조사가 붙어("제안서는") 공백 토큰이 잘 안 맞음 → 문자 2-gram 겹침 비율로 점수
+python app.py load   카톡 색인 + 노션 페이지를 docfinder.db로 적재
+uvicorn app:app      GET /search, POST /correction
+
+한국어는 조사가 붙어서 공백 단위로는 잘 안 맞기 때문에 문자 2-gram 겹침 비율로 점수를 매긴다.
 """
 import json, re, sqlite3, sys
 from datetime import datetime
@@ -13,10 +14,37 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from parse_kakao import URL, bigrams
+from parse_kakao import URL, bigrams, similarity
 
 DB = "docfinder.db"
 NOTION_ID = re.compile(r"([0-9a-f]{32})(?:[?#]|$)")
+
+# (주소에 포함된 문자열, 카드 표시 이름, 검색용 설명)
+# 링크만 있는 메시지는 한글이 없어서 설명이 없으면 검색에 안 걸린다.
+LINK_KINDS = [
+    ("discord.gg", "디스코드 초대", "디스코드 서버 초대"),
+    ("discord.com", "디스코드", "디스코드"),
+    ("when2meet.com", "when2meet", "가능한 시간 조율 체크"),
+    ("forms.gle", "구글폼", "구글폼 신청서 지원서 설문"),
+    ("docs.google.com/forms", "구글폼", "구글폼 신청서 지원서 설문"),
+    ("docs.google.com/spreadsheets", "구글 시트", "구글 스프레드시트 시트"),
+    ("docs.google.com/document", "구글 문서", "구글 문서"),
+    ("docs.google.com/presentation", "구글 슬라이드", "구글 슬라이드 발표 자료"),
+    ("drive.google.com", "구글 드라이브", "구글 드라이브 폴더 파일"),
+    ("open.kakao.com", "오픈채팅", "카카오 오픈채팅방"),
+    ("instagram.com", "인스타그램", "인스타그램 홍보"),
+    ("notion.so", "노션", "노션 페이지"),
+    ("notion.site", "노션", "노션 페이지"),
+    ("figma.com", "피그마", "피그마 디자인"),
+    ("github.com", "깃허브", "깃허브 저장소"),
+    ("zoom.us", "줌", "줌 화상 회의"),
+    ("youtube.com", "유튜브", "유튜브 영상"),
+    ("youtu.be", "유튜브", "유튜브 영상"),
+]
+
+# 검색 옵션. 옵션별 효과는 compare.py의 search_ablation으로 측정한다.
+FEATURES = {"link_desc", "dedup"}
+STOPWORDS = ["링크", "주소", "어디", "어딨", "뭐였", "뭐더라", "있었", "있던", "그거", "거", "것", "좀", "관련"]
 
 
 def load_titles():
@@ -24,40 +52,33 @@ def load_titles():
     return dict(pd.read_csv(p).values) if p.exists() else {}
 
 
+def link_kind(url):
+    return next(((label, desc) for key, label, desc in LINK_KINDS if key in url), (None, ""))
+
+
 def link_label(url, titles):
-    """노션 URL의 32자리 ID → 페이지 이름. 매칭이 없으면 도메인만"""
+    """노션 페이지 이름 > 링크 종류 > 도메인 순으로 표시 이름을 정한다."""
     if not url:
         return None
     m = NOTION_ID.search(url.split("?")[0].rstrip("/") + "?")
-    return titles.get(m[1]) if m and m[1] in titles else urlparse(url).netloc
+    if m and m[1] in titles:
+        return titles[m[1]]
+    return link_kind(url)[0] or urlparse(url).netloc
 
 
-def build_db():
+def kakao_docs():
+    p = Path("results/index_all.csv")
+    if p.exists():
+        return pd.read_csv(p, encoding="utf-8-sig")
+    # 색인이 없으면 test 정답 양성만 사용 (LLM 없이 실행할 때)
     ext = pd.read_csv("results/extraction.csv", encoding="utf-8-sig")
     test = pd.read_csv("data/test.csv", encoding="utf-8-sig")[["id", "text", "is_relevant"]]
     df = ext.merge(test, on="id")
-    # 지금은 사용자가 단 정답 라벨로 자료 공유 메시지만 남김. 3일차에 분류기 결과로 교체
-    df = df[df["is_relevant"] == 1]
-    titles = load_titles()
-    df["link_label"] = df["location_url"].map(lambda u: link_label(u if isinstance(u, str) else None, titles))
-    # 대표 링크(location_url)는 하나뿐이라, 링크가 여러 개인 공고(인스타·노션·지원폼 등)는 나머지가 안 보였음
-    # → 원문의 모든 링크를 [{url, label}] JSON으로 따로 저장해 화면에 전부 보여 줌
-    df["links"] = df["text"].map(lambda t: json.dumps(
-        [{"url": u, "label": link_label(u, titles)} for u in dict.fromkeys(URL.findall(t))], ensure_ascii=False))
-    df.loc[df["location_hint"].fillna("").str.contains("http"), "location_hint"] = None  # extract.clean과 같은 규칙
-    df["source"] = "kakao"
-    notion = load_notion_pages()
-    cols = ["id", "source", "timestamp", "text", "project_name", "file_type", "location_url", "link_label",
-            "location_hint", "due_date", "key_info", "links"]
-    with sqlite3.connect(DB) as con:
-        pd.concat([df, notion])[cols].to_sql("docs", con, if_exists="replace", index=False)
-    print(f"카톡 {len(df)}건 + 노션 {len(notion)}건(본문 있음 {(notion.text.str.len() > 0).sum()}) → {DB} "
-          f"(카톡 링크 {df.location_url.notna().sum()}개 중 노션 이름 매칭 {df.link_label.isin(titles.values()).sum()}개)")
+    return df[df["is_relevant"] == 1].assign(keywords=None, link_purpose=None)
 
 
 def load_notion_pages():
-    """notion_sync.py가 만든 pages.csv(마스킹된 본문) → 카톡 메시지와 같은 칸으로 맞춤
-    id는 카톡 id와 겹치지 않게 음수, 정정(POST /correction) 대상은 아님"""
+    """pages.csv를 카톡 문서와 같은 칸으로 맞춘다. id는 카톡과 겹치지 않게 음수."""
     p = Path("data/notion/pages.csv")
     if not p.exists():
         return pd.DataFrame(columns=["id", "source", "text"])
@@ -70,35 +91,72 @@ def load_notion_pages():
     })
 
 
-def search(q, k=10):
+def build_db():
+    df = kakao_docs()
+    titles = load_titles()
+    df["link_label"] = df["location_url"].map(lambda u: link_label(u if isinstance(u, str) else None, titles))
+    urls = df["text"].map(lambda t: list(dict.fromkeys(URL.findall(t))))
+    df["links"] = urls.map(lambda us: json.dumps([{"url": u, "label": link_label(u, titles)} for u in us],
+                                                 ensure_ascii=False))
+    df["link_desc"] = urls.map(lambda us: " ".join(dict.fromkeys(link_kind(u)[1] for u in us)).strip() or None)
+    df.loc[df["location_hint"].fillna("").str.contains("http"), "location_hint"] = None
+    df["source"] = "kakao"
+    notion = load_notion_pages()
+    cols = ["id", "source", "timestamp", "text", "project_name", "file_type", "location_url", "link_label",
+            "location_hint", "due_date", "key_info", "links", "keywords", "link_purpose", "link_desc"]
+    with sqlite3.connect(DB) as con:
+        pd.concat([df, notion]).reindex(columns=cols).to_sql("docs", con, if_exists="replace", index=False)
+    print(f"카톡 {len(df)}건 + 노션 {len(notion)}건(본문 있음 {(notion.text.str.len() > 0).sum()}) → {DB} "
+          f"(핵심어 {df.keywords.notna().sum()}건, 링크 목적 {df.link_purpose.notna().sum()}건)")
+
+
+def strip_stopwords(q):
+    kept = [w for w in q.split() if not any(w.startswith(s) and len(w) - len(s) <= 2 for s in STOPWORDS)]
+    return " ".join(kept) or q
+
+
+def search(q, k=10, features=None):
+    on = FEATURES if features is None else features
     with sqlite3.connect(DB) as con:
         con.row_factory = sqlite3.Row
         docs = [dict(r) for r in con.execute("SELECT * FROM docs")]
-    qg = bigrams(q)
+    qg = bigrams(strip_stopwords(q) if "stopwords" in on else q)
     if not qg:
         return []
-    def hit(s):
-        return len(qg & bigrams(s)) / len(qg)  # 질문 2-gram 중 문서에 있는 비율
 
+    def hit(s):
+        return len(qg & bigrams(s)) / len(qg)
+
+    meta_cols = ["project_name", "key_info", "location_hint", "link_label"]
+    meta_cols += ["link_purpose"] if "link_purpose" in on else []
+    meta_cols += ["keywords"] if "keywords" in on else []
+    meta_cols += ["link_desc"] if "link_desc" in on else []
     for d in docs:
+        body = d["text"] or ""
         if d.get("source") == "notion":
-            # 노션 본문은 수천 자라 아무 질문에나 2-gram이 다 들어 있음 → 제목 60% + 본문 40%로 점수 상한을 둠
-            d["score"] = round(0.6 * hit(d["project_name"]) + 0.4 * hit(d["text"] or ""), 3)
+            # 본문이 길어서 대부분의 질문과 겹치므로 제목 비중을 높인다
+            d["score"] = round(0.6 * hit(d["project_name"]) + 0.4 * hit(body), 3)
             continue
-        # 원문 + 추출 필드 + 노션 페이지 이름을 합쳐서 2-gram 집합을 만듦
-        hay = " ".join(str(d[c]) for c in ["text", "project_name", "key_info", "location_hint", "link_label"] if d[c])
-        d["score"] = round(hit(hay), 3)
+        meta = " ".join(str(d[c]) for c in meta_cols if d.get(c))
+        if "weighted" in on:
+            d["score"] = round(0.6 * hit(meta) + 0.4 * hit(body), 3)
+        else:
+            d["score"] = round(hit(meta + " " + body), 3)
     docs = [d for d in docs if d["score"] > 0]
-    docs.sort(key=lambda d: (d["score"], d["timestamp"]), reverse=True)  # 점수가 같으면 최신 메시지 먼저
+    docs.sort(key=lambda d: (d["score"], d["timestamp"] or ""), reverse=True)
+    if "dedup" in on:
+        kept = []
+        for d in docs:
+            if not any(similarity((d["text"] or "")[:300], (x["text"] or "")[:300]) >= 0.8 for x in kept):
+                kept.append(d)
+            if len(kept) == k:
+                break
+        docs = kept
     return docs[:k]
 
 
-app = FastAPI()
-app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173"], allow_methods=["*"], allow_headers=["*"])
-
-
 def snippet(text, q, n=120):
-    """카톡 메시지는 앞부분, 긴 노션 본문은 질문 낱말이 처음 나오는 줄부터 보여 줌"""
+    """짧으면 그대로, 길면 질문 낱말이 처음 나오는 줄부터 자른다."""
     if len(text) <= n:
         return text
     pos = min((i for w in q.split() if len(w) >= 2 and (i := text.find(w[:2])) >= 0), default=0)
@@ -106,13 +164,18 @@ def snippet(text, q, n=120):
     return "…" + text[start:start + n - 1] if start else text[:n]
 
 
+app = FastAPI()
+app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173"], allow_methods=["*"], allow_headers=["*"])
+
+
 @app.get("/search")
 def api_search(q: str, k: int = 10):
     out = []
     for d in search(q, k):
-        text = d.pop("text") or ""  # pop을 먼저 해야 원문 전체가 응답에 섞이지 않음 (pytest로 발견)
+        text = d.pop("text") or ""  # 응답에 원문 전체가 들어가지 않도록 먼저 꺼낸다
         links = json.loads(d.pop("links", None) or "[]")
-        out.append({**d, "source": d.get("source") or "kakao", "snippet": snippet(text, q), "links": links})
+        extra = {c: d.get(c) for c in ("keywords", "link_purpose", "link_desc")}
+        out.append({**d, **extra, "source": d.get("source") or "kakao", "snippet": snippet(text, q), "links": links})
     return out
 
 
@@ -125,14 +188,13 @@ class Correction(BaseModel):
 
 @app.post("/correction")
 def api_correction(c: Correction):
-    # 저장만 함 (재학습은 범위 밖)
     with open("data/corrections.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps({**c.model_dump(), "at": datetime.now().isoformat(timespec="seconds")},
                            ensure_ascii=False) + "\n")
     return {"ok": True}
 
 
-if Path("web/dist").exists():  # 빌드 후에는 한 서버에서 화면까지 서빙
+if Path("web/dist").exists():
     app.mount("/", StaticFiles(directory="web/dist", html=True), name="web")
 
 if __name__ == "__main__" and sys.argv[1:] == ["load"]:

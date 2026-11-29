@@ -1,5 +1,6 @@
-"""카톡 대화 .txt → 파싱 → 버릴 줄 제거 → 중복 제거 → 민감 구간 제외 → 마스킹 → data/masked/kakao.csv
-사용법: python parse_kakao.py <카톡원본.txt>
+"""카톡 대화 내보내기(.txt)를 파싱하고 마스킹해서 data/masked/kakao.csv로 저장
+
+python parse_kakao.py <카톡원본.txt>
 """
 import csv, json, re, sys
 from datetime import datetime
@@ -10,11 +11,11 @@ DATE_LINE = re.compile(r"^-+ (\d{4})년 (\d{1,2})월 (\d{1,2})일 .+ -+$")
 MSG_LINE = re.compile(r"^\[(.+?)\] \[(오전|오후) (\d{1,2}):(\d{2})\] (.*)$")
 SYSTEM_LINE = re.compile(r"님[이을].*(초대했습니다|나갔습니다|들어왔습니다)\.?$")
 DROP_TEXT = re.compile(r"^(이모티콘|사진|사진 \d+장|동영상|메시지가 삭제되었습니다\.|파일: .*)$")
-URL = re.compile(r"(https?://[^\s가-힣]+)")  # URL 뒤에 한글이 붙어도 한글에서 끊음
+URL = re.compile(r"(https?://[^\s가-힣]+)")  # URL 뒤에 붙은 한글은 제외
 
 
 def to_24h(ampm, h, m):
-    h = int(h) % 12 + (12 if ampm == "오후" else 0)  # 오전 12시 → 0시, 오후 12시 → 12시
+    h = int(h) % 12 + (12 if ampm == "오후" else 0)
     return f"{h:02d}:{m}"
 
 
@@ -25,11 +26,11 @@ def parse(lines):
         if d := DATE_LINE.match(line):
             day = f"{int(d[1]):04d}-{int(d[2]):02d}-{int(d[3]):02d}"
         elif day is None or SYSTEM_LINE.search(line):
-            continue  # 파일 헤더(첫 날짜선 이전), 초대/퇴장 안내
+            continue
         elif m := MSG_LINE.match(line):
             msgs.append({"timestamp": f"{day} {to_24h(m[2], m[3], m[4])}", "sender": m[1], "text": m[5]})
         elif msgs:
-            msgs[-1]["text"] += "\n" + line  # 여러 줄 메시지: 이전 메시지에 이어붙임
+            msgs[-1]["text"] += "\n" + line  # 여러 줄 메시지
     return msgs
 
 
@@ -45,7 +46,7 @@ def similarity(a, b):
 
 
 def dedup(msgs, min_len=50, threshold=0.9):
-    """긴 메시지끼리 거의 같으면 처음 것만 남김 (반복 모집 공고 등)"""
+    """거의 같은 긴 메시지는 처음 것만 남긴다."""
     kept, long_seen = [], []
     for m in msgs:
         if len(m["text"]) >= min_len:
@@ -64,7 +65,7 @@ def load_ranges(path):
 
 
 def is_sensitive(m, ranges, cfg):
-    if any(s <= m["timestamp"] <= e for s, e in ranges):  # "YYYY-MM-DD HH:MM" 문자열은 사전순 = 시간순
+    if any(s <= m["timestamp"] <= e for s, e in ranges):
         return True
     t = m["text"]
     if re.search(r"(깃허브|깃헙|github).{0,10}(아이디|id)", t, re.I):
@@ -77,8 +78,7 @@ SURNAMES = set("김이박최정강조윤장임한오서신권황안송류전홍�
 
 
 def name_variants(name):
-    """표시 이름 'UMC 홍길동/디자인' → ['UMC 홍길동/디자인', '홍길동', '길동']
-    본문에선 '홍길동님', '길동아'처럼 부르므로 실명(성씨로 시작하는 3글자)과 이름 2글자도 치환 대상"""
+    """'UMC 홍길동/디자인' -> ['UMC 홍길동/디자인', '홍길동', '길동']"""
     out = [name]
     for tok in re.findall(r"(?<![가-힣])[가-힣]{3}(?![가-힣])", name):
         if tok[0] in SURNAMES:
@@ -87,7 +87,7 @@ def name_variants(name):
 
 
 def mask_plain(t, names):
-    for name in sorted(names, key=len, reverse=True):  # 긴 이름부터 치환 ("김철수" 먼저, "철수" 나중)
+    for name in sorted(names, key=len, reverse=True):
         t = t.replace(name, names[name])
     t = re.sub(r"[\w.+-]+@[\w-]+\.[\w.]+", "[이메일]", t)
     t = re.sub(r"@(?!멤버)\S+", "@멤버", t)  # 매핑에 없는 @멘션
@@ -98,14 +98,14 @@ def mask_plain(t, names):
 
 
 def mask(t, names):
-    # URL 안의 숫자(노션 ID 등)는 학번/계좌로 오인하지 않도록 URL 밖만 마스킹
+    # URL 안의 숫자는 건드리지 않는다
     return "".join(p if URL.fullmatch(p) else mask_plain(p, names) for p in URL.split(t))
 
 
 def main(src):
     msgs = parse(open(src, encoding="utf-8-sig"))
     n_parsed = len(msgs)
-    senders = [m["sender"] for m in msgs]  # 제외될 메시지의 발신자도 본문에서 마스킹해야 하므로 미리 저장
+    senders = [m["sender"] for m in msgs]  # 제외되는 메시지의 발신자도 마스킹 대상
     msgs = [m for m in msgs if not DROP_TEXT.match(m["text"].strip())]
     n_dropped = n_parsed - len(msgs)
     n_before = len(msgs)
@@ -118,14 +118,14 @@ def main(src):
     msgs = [m for m in msgs if not is_sensitive(m, ranges, cfg)]
     n_excluded = n_before - len(msgs)
 
-    # 발신자 → 멤버N (등장 순서대로), names.txt의 이름도 같은 표에 추가
+    # 발신자와 names.txt의 이름 -> 멤버N
     names = {}
     extra = Path("data/names.txt")
     extra_names = [l.strip() for l in extra.read_text(encoding="utf-8").splitlines()
                    if l.strip() and not l.startswith("#")] if extra.exists() else []
     for n in senders + extra_names:
         alias = names.get(n) or f"멤버{len(set(names.values())) + 1}"
-        for v in name_variants(n):  # 같은 사람의 여러 표기 → 같은 멤버N
+        for v in name_variants(n):
             names.setdefault(v, alias)
     for i, m in enumerate(msgs):
         m["id"] = i
@@ -135,7 +135,7 @@ def main(src):
     Path("data/masked").mkdir(parents=True, exist_ok=True)
     pd.DataFrame(msgs)[["id", "timestamp", "sender", "text"]].to_csv("data/masked/kakao.csv", index=False)
     Path("data/raw").mkdir(parents=True, exist_ok=True)
-    with open("data/raw/member_map.csv", "w", encoding="utf-8", newline="") as f:  # 매핑표는 raw에만
+    with open("data/raw/member_map.csv", "w", encoding="utf-8", newline="") as f:
         csv.writer(f).writerows([["name", "alias"], *names.items()])
 
     print(f"파싱된 메시지: {n_parsed}")

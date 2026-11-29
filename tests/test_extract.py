@@ -31,7 +31,7 @@ def test_날짜가_없으면_null():
 def test_마감_표현_판별():
     assert DUE_CUE.search("오늘까지 올려주세요")
     assert DUE_CUE.search("이번 주 일요일")
-    assert not DUE_CUE.search("넵 가능합니다~!!")  # 1차 실행에서 LLM이 마감일을 지어낸 유형
+    assert not DUE_CUE.search("넵 가능합니다~!!")  # LLM이 마감일을 지어내던 유형
 
 
 def _row(**kw):

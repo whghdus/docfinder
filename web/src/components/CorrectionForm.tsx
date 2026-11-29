@@ -9,7 +9,7 @@ const FIELDS: { key: Correction["field"]; label: string }[] = [
   { key: "key_info", label: "핵심 내용" },
 ];
 
-// 추출이 틀렸을 때 고칠 값을 서버에 보냄 (서버는 corrections.jsonl에 저장만)
+// 추출 결과 정정 요청 (서버는 저장만 한다)
 export default function CorrectionForm({ result, onDone }: { result: SearchResult; onDone: () => void }) {
   const [field, setField] = useState<Correction["field"]>("project_name");
   const [value, setValue] = useState(result.project_name ?? "");
