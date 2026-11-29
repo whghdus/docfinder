@@ -3,7 +3,7 @@ export type FileType = "공고" | "공지" | "회의" | "설문/투표" | "기�
 
 export interface SearchResult {
   id: number; // 노션 페이지는 음수
-  source: "kakao" | "notion";
+  source: "kakao" | "discord" | "notion";
   timestamp: string;
   project_name: string | null;
   file_type: FileType | null;

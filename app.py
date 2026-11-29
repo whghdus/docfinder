@@ -1,6 +1,6 @@
 """검색 API
 
-python app.py load   카톡 색인 + 노션 페이지를 docfinder.db로 적재
+python app.py load   카톡·디스코드 색인 + 노션 페이지를 docfinder.db로 적재
 uvicorn app:app      GET /search, POST /correction
 
 한국어는 조사가 붙어서 공백 단위로는 잘 안 맞기 때문에 문자 2-gram 겹침 비율로 점수를 매긴다.
@@ -91,22 +91,30 @@ def load_notion_pages():
     })
 
 
+def discord_docs():
+    p = Path("results/index_discord.csv")
+    if not p.exists():
+        return pd.DataFrame()
+    return pd.read_csv(p, encoding="utf-8-sig").assign(source="discord")
+
+
 def build_db():
-    df = kakao_docs()
+    df = pd.concat([kakao_docs().assign(source="kakao"), discord_docs()], ignore_index=True)
     titles = load_titles()
     df["link_label"] = df["location_url"].map(lambda u: link_label(u if isinstance(u, str) else None, titles))
     urls = df["text"].map(lambda t: list(dict.fromkeys(URL.findall(t))))
-    df["links"] = urls.map(lambda us: json.dumps([{"url": u, "label": link_label(u, titles)} for u in us],
-                                                 ensure_ascii=False))
+    origin = df.get("message_url", pd.Series(index=df.index, dtype=object))
+    df["links"] = [json.dumps(([{"url": o, "label": "디스코드 원문"}] if isinstance(o, str) else [])
+                              + [{"url": u, "label": link_label(u, titles)} for u in us], ensure_ascii=False)
+                   for us, o in zip(urls, origin)]
     df["link_desc"] = urls.map(lambda us: " ".join(dict.fromkeys(link_kind(u)[1] for u in us)).strip() or None)
     df.loc[df["location_hint"].fillna("").str.contains("http"), "location_hint"] = None
-    df["source"] = "kakao"
     notion = load_notion_pages()
     cols = ["id", "source", "timestamp", "text", "project_name", "file_type", "location_url", "link_label",
             "location_hint", "due_date", "key_info", "links", "keywords", "link_purpose", "link_desc"]
     with sqlite3.connect(DB) as con:
         pd.concat([df, notion]).reindex(columns=cols).to_sql("docs", con, if_exists="replace", index=False)
-    print(f"카톡 {len(df)}건 + 노션 {len(notion)}건(본문 있음 {(notion.text.str.len() > 0).sum()}) → {DB} "
+    print(f"카톡 {(df.source == 'kakao').sum()}건 + 디스코드 {(df.source == 'discord').sum()}건 + 노션 {len(notion)}건(본문 있음 {(notion.text.str.len() > 0).sum()}) → {DB} "
           f"(핵심어 {df.keywords.notna().sum()}건, 링크 목적 {df.link_purpose.notna().sum()}건)")
 
 

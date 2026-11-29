@@ -27,3 +27,6 @@ results/index_all.csv
 results/index_cache.jsonl
 results/index_all.log
 results/clf_cache.jsonl
+results/index_discord.csv
+results/index_cache_discord.jsonl
+results/clf_cache_discord.jsonl
