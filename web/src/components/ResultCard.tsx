@@ -21,7 +21,11 @@ export default function ResultCard({ result: r }: { result: SearchResult }) {
   return (
     <div className="rounded border border-gray-200 bg-white p-4">
       <div className="flex items-center gap-2">
-        {r.file_type && <span className="rounded bg-gray-100 px-2 py-0.5 text-xs">{r.file_type}</span>}
+        {r.file_type && (
+          <span className={`rounded px-2 py-0.5 text-xs ${r.source === "notion" ? "bg-amber-100" : "bg-gray-100"}`}>
+            {r.file_type}
+          </span>
+        )}
         <h2 className="font-semibold">{r.project_name ?? "(프로젝트명 없음)"}</h2>
         <span className="ml-auto text-xs text-gray-400">{r.timestamp}</span>
       </div>
@@ -44,9 +48,12 @@ export default function ResultCard({ result: r }: { result: SearchResult }) {
         {r.key_info && !repeats(r.key_info, r.snippet) && <p>{r.key_info}</p>}
         <p className="whitespace-pre-line text-gray-500">{r.snippet}</p>
       </div>
-      <button className="mt-2 text-xs text-gray-500 underline" onClick={() => setEditing(!editing)}>
-        {editing ? "닫기" : "수정"}
-      </button>
+      {/* 노션 페이지는 추출 결과가 아니라 원본이라 정정할 칸이 없음 */}
+      {r.source === "kakao" && (
+        <button className="mt-2 text-xs text-gray-500 underline" onClick={() => setEditing(!editing)}>
+          {editing ? "닫기" : "수정"}
+        </button>
+      )}
       {editing && <CorrectionForm result={r} onDone={() => setEditing(false)} />}
     </div>
   );

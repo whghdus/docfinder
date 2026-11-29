@@ -4,6 +4,7 @@ python notion_sync.py
 손으로 내보낸 파일을 정리하던 prep_notion.py를 대신합니다. 출력 형식이 같아서 app.py, compare.py는 그대로 씁니다.
 - links.csv: Integration에 공유된 모든 페이지·데이터베이스의 이름 (검색 결과에서 노션 URL → 페이지 이름)
 - schedule.csv: 일정 데이터베이스의 이름·날짜 (추출 마감일 대조)
+- pages.csv: 민감 필터를 통과한 페이지의 본문 (마스킹 후 저장, 검색 대상)
 
 준비 (.env, 커밋 금지)
   NOTION_TOKEN=secret_...            # notion.so/my-integrations 에서 만든 내부 Integration 토큰
@@ -11,13 +12,13 @@ python notion_sync.py
   NOTION_DATE_PROP=날짜               # (선택) 일정 DB의 날짜 속성 이름, 기본 "날짜"
 노션에서 공유할 페이지마다 ··· → 연결(Connections) → 이 Integration 추가. 공유하지 않은 페이지는 API로 보이지 않습니다.
 상위 페이지에 연결하면 하위 전체(지원자 페이지 포함)가 공유되므로, 필요한 페이지에만 연결하는 것이 안전합니다.
-* 가져오는 것은 페이지 제목과 일정뿐, 본문은 읽지 않습니다.
+* 본문은 민감 필터를 통과한 페이지만 읽고, 카톡과 같은 마스킹(이름 → 멤버N, 전화·이메일·계좌·학번)을 거쳐 저장합니다.
 """
 import json, os, re, urllib.error, urllib.request
 from pathlib import Path
 import pandas as pd
 from dotenv import load_dotenv
-from parse_kakao import SURNAMES
+from parse_kakao import SURNAMES, mask, name_variants
 
 API = "https://api.notion.com/v1"
 VERSION = "2022-06-28"  # 데이터베이스 query를 그대로 쓰는 버전
@@ -29,6 +30,13 @@ def make_post(token):
             "Authorization": f"Bearer {token}", "Notion-Version": VERSION, "Content-Type": "application/json"})
         return json.load(urllib.request.urlopen(req, timeout=30))
     return post
+
+
+def make_get(token):
+    def get(path):
+        req = urllib.request.Request(f"{API}{path}", headers={"Authorization": f"Bearer {token}", "Notion-Version": VERSION})
+        return json.load(urllib.request.urlopen(req, timeout=30))
+    return get
 
 
 def paginate(post, path, body):
@@ -98,7 +106,71 @@ def fetch_links(post):
     rows = [(pid, t) for pid, t in titles.items() if t and not blocked(pid)]
     df = pd.DataFrame(rows, columns=["page_id", "title"]).drop_duplicates("page_id")
     df.attrs["dropped"] = sum(1 for pid, t in titles.items() if t and blocked(pid))
+    df.attrs["objs"] = objs  # 본문 가져올 때 URL·수정 시각을 다시 쓰려고 남김
     return df
+
+
+def rich_text(rt):
+    """사람 멘션(@이름)은 실명이 그대로 오므로 본문에 넣기 전에 @멤버로 바꿈"""
+    return "".join("@멤버" if t.get("type") == "mention" and t["mention"].get("type") == "user"
+                   else t.get("plain_text", "") for t in rt or [])
+
+
+def block_texts(get, block_id, depth=0):
+    """블록 트리를 따라가며 글자만 모음. 하위 페이지·DB는 따로 공유된 문서라 따라가지 않음"""
+    out, cursor = [], None
+    while True:
+        res = get(f"/blocks/{block_id}/children?page_size=100" + (f"&start_cursor={cursor}" if cursor else ""))
+        for b in res["results"]:
+            data = b.get(b["type"], {})
+            if b["type"] == "table_row":
+                out.append(" | ".join(rich_text(c) for c in data.get("cells", [])))
+            elif "rich_text" in data:
+                out.append(rich_text(data["rich_text"]))
+            if b.get("has_children") and b["type"] not in ("child_page", "child_database") and depth < 3:
+                out += block_texts(get, b["id"], depth + 1)
+        if not res.get("has_more"):
+            return [t for t in out if t.strip()]
+        cursor = res["next_cursor"]
+
+
+def member_names():
+    """카톡 마스킹 때 만든 이름 → 멤버N 표를 그대로 써서 같은 사람은 같은 멤버N이 되게 함"""
+    names = {}
+    p = Path("data/raw/member_map.csv")
+    if p.exists():
+        names.update(dict(pd.read_csv(p).values))
+    for n in NAMES:
+        alias = names.get(n) or f"멤버{len(set(names.values())) + 1}"
+        for v in name_variants(n):
+            names.setdefault(v, alias)
+    return names
+
+
+def mask_notion(text, names):
+    """카톡 마스킹은 이름 2글자("지원")도 바꾸는데, 공고 본문에선 "지원해주셔서"처럼 일반 낱말이 깨짐
+    → 2글자는 호칭(님·씨·아·야)이 붙을 때만 바꾸고, 3글자 이상은 그대로 바꿈"""
+    full = {n: a for n, a in names.items() if len(n) != 2}
+    short = {n: a for n, a in names.items() if len(n) == 2 and re.fullmatch(r"[가-힣]{2}", n)}
+    text = mask(text, full)
+    for n in sorted(short, key=lambda n: -len(n)):
+        # 성씨 + 이름 2글자가 한 낱말이면 실명 (표에 성까지 다른 표기로 들어간 경우 대비)
+        text = re.sub(rf"(?<![가-힣])[{''.join(SURNAMES)}]{n}(?![가-힣])", short[n], text)
+        text = re.sub(rf"{n}(?=님|씨|아\b|야\b)", short[n], text)
+    return text
+
+
+def fetch_pages(get, links, names):
+    objs = links.attrs["objs"]
+    rows = []
+    for pid, title in links.itertuples(index=False, name=None):
+        o = objs[pid]
+        if o["object"] != "page":
+            continue  # DB 자체는 본문이 없음 (DB 안의 페이지는 따로 목록에 있음)
+        body = "\n".join(block_texts(get, pid))
+        rows.append((pid, title, o.get("url"), o.get("last_edited_time", "")[:16].replace("T", " "),
+                     mask_notion(body, names)))
+    return pd.DataFrame(rows, columns=["page_id", "title", "url", "edited", "text"]).drop_duplicates("page_id")
 
 
 def fetch_schedule(post, db_id, date_prop="날짜"):
@@ -119,6 +191,9 @@ def main():
     links = fetch_links(post)
     links.to_csv("data/notion/links.csv", index=False)
     msg = f"links.csv: {len(links)}개 (민감 페이지와 그 하위 {links.attrs['dropped']}개 제외)"
+    pages = fetch_pages(make_get(os.environ["NOTION_TOKEN"]), links, member_names())
+    pages.to_csv("data/notion/pages.csv", index=False)
+    msg += f", pages.csv: 본문 있는 페이지 {(pages.text.str.len() > 0).sum()}/{len(pages)}개"
     if db := os.getenv("NOTION_SCHEDULE_DB"):
         try:
             sched = fetch_schedule(post, db, os.getenv("NOTION_DATE_PROP", "날짜"))
