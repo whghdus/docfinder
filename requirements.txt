@@ -8,3 +8,5 @@ uvicorn
 torch
 transformers
 scikit-learn
+pytest
+httpx
