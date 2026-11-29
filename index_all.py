@@ -1,6 +1,7 @@
-"""카톡 전체 색인
+"""대화 전체 색인
 
-python index_all.py   data/masked/kakao.csv -> results/index_all.csv
+python index_all.py           data/masked/kakao.csv -> results/index_all.csv
+python index_all.py discord   data/masked/discord.csv -> results/index_discord.csv
 
 1. 분류: 규칙 또는 LLM이 자료 공유라고 하면 고른다. LLM은 규칙이 놓친 10자 이상 메시지만 본다.
 2. 추출: results/extraction.csv에 있으면 재사용하고 나머지만 새로 추출한다.
@@ -14,11 +15,15 @@ import pandas as pd
 from classify import rule_predict
 from parse_kakao import URL
 
-CACHE = Path("results/index_cache.jsonl")
-CLF_CACHE = Path("results/clf_cache.jsonl")
-OUT = "results/index_all.csv"
+# 입력, 출력, 보강 캐시, 분류 캐시
+SOURCES = {
+    "kakao": ("data/masked/kakao.csv", "results/index_all.csv",
+              Path("results/index_cache.jsonl"), Path("results/clf_cache.jsonl")),
+    "discord": ("data/masked/discord.csv", "results/index_discord.csv",
+                Path("results/index_cache_discord.jsonl"), Path("results/clf_cache_discord.jsonl")),
+}
 
-PROMPT = """대학 동아리 운영진 단톡방의 메시지 하나와 그 앞뒤 대화입니다.
+PROMPT = """대학 동아리 운영진 대화방(카톡 또는 디스코드)의 메시지 하나와 그 앞뒤 대화입니다.
 가운데 [대상] 메시지를 나중에 검색으로 다시 찾을 수 있게 정보를 JSON 하나로만 답하세요.
 
 - keywords: 이 메시지를 찾을 때 사람이 칠 만한 핵심어 3~6개 (명사 위주, 예: ["디스코드", "초대 링크", "서버"])
@@ -61,53 +66,66 @@ def enrich(df, i):
             "ok": True}
 
 
-def load_cache():
-    if not CACHE.exists():
+def read_jsonl(path):
+    if not path.exists():
         return {}
-    return {r["id"]: r for r in map(json.loads, CACHE.read_text(encoding="utf-8").splitlines())}
+    return {r["id"]: r for r in map(json.loads, path.read_text(encoding="utf-8").splitlines())}
 
 
-def classify_all(kakao):
+def classify_all(msgs, clf_cache):
     from classify import llm_predict_one
-    rule = pd.Series(rule_predict(kakao["text"].tolist()), index=kakao.index)
-    cache = {}
-    if CLF_CACHE.exists():
-        cache = {r["id"]: r["pred"] for r in map(json.loads, CLF_CACHE.read_text(encoding="utf-8").splitlines())}
-    todo = kakao[(rule == 0) & (kakao["text"].str.len() >= 10) & ~kakao["id"].isin(cache)]
+    rule = pd.Series(rule_predict(msgs["text"].tolist()), index=msgs.index)
+    cache = {i: r["pred"] for i, r in read_jsonl(clf_cache).items()}
+    todo = msgs[(rule == 0) & (msgs["text"].str.len() >= 10) & ~msgs["id"].isin(cache)]
     print(f"규칙 양성 {int(rule.sum())}건, LLM으로 다시 볼 메시지 {len(todo)}건 (캐시 {len(cache)}건, 건당 약 4초)")
-    with open(CLF_CACHE, "a", encoding="utf-8") as f:
+    with open(clf_cache, "a", encoding="utf-8") as f:
         for n, r in enumerate(todo.itertuples(), 1):
             cache[r.id] = llm_predict_one(r.text)
             f.write(json.dumps({"id": int(r.id), "pred": cache[r.id]}) + "\n")
             f.flush()
             print(f"\r분류 {n}/{len(todo)}", end="", file=sys.stderr)
     print(file=sys.stderr)
-    llm = kakao["id"].map(cache).fillna(0).astype(int)
+    llm = msgs["id"].map(cache).fillna(0).astype(int)
     print(f"LLM이 추가로 고른 메시지 {int(((rule == 0) & (llm == 1)).sum())}건")
     return (rule == 1) | (llm == 1)
 
 
-def main():
-    kakao = pd.read_csv("data/masked/kakao.csv")
-    picked = kakao[classify_all(kakao)]
-    print(f"분류: {len(kakao)}건 중 {len(picked)}건 자료 공유로 판단")
+def reuse_extraction(picked, out_path, source):
+    """이전 색인 결과와 test 추출 결과에 있는 메시지는 다시 추출하지 않는다."""
+    frames = []
+    if Path(out_path).exists():
+        frames.append(pd.read_csv(out_path, encoding="utf-8-sig"))
+    if source == "kakao" and Path("results/extraction.csv").exists():
+        frames.append(pd.read_csv("results/extraction.csv", encoding="utf-8-sig"))
+    if not frames:
+        return pd.DataFrame(columns=["id"])
+    done = pd.concat(frames).drop_duplicates("id")
+    keep = ["id", "timestamp", "project_name", "file_type", "location_url", "location_hint", "due_date",
+            "key_info", "due_src"]
+    return done[done["id"].isin(picked["id"])].reindex(columns=keep)
 
-    done = pd.read_csv("results/extraction.csv", encoding="utf-8-sig")
-    done = done[done["id"].isin(picked["id"])]
+
+def main(source="kakao"):
+    src, out_path, cache_path, clf_path = SOURCES[source]
+    msgs = pd.read_csv(src)
+    picked = msgs[classify_all(msgs, clf_path)]
+    print(f"분류: {len(msgs)}건 중 {len(picked)}건 자료 공유로 판단")
+
+    done = reuse_extraction(picked, out_path, source)
     new = picked[~picked["id"].isin(done["id"])]
     print(f"추출 재사용 {len(done)}건, 새로 추출 {len(new)}건 (건당 약 13초)")
     if len(new):
         from extract import extract
         done = pd.concat([done, extract(new[["id", "timestamp", "text"]])])
 
-    cache = load_cache()
-    pos = {pid: i for i, pid in enumerate(kakao["id"])}
+    cache = read_jsonl(cache_path)
+    pos = {pid: i for i, pid in enumerate(msgs["id"])}
     todo = [pid for pid in picked["id"] if pid not in cache]
     print(f"핵심어/링크 목적: 캐시 {len(picked) - len(todo)}건, 새로 {len(todo)}건")
-    with open(CACHE, "a", encoding="utf-8") as f:
+    with open(cache_path, "a", encoding="utf-8") as f:
         for n, pid in enumerate(todo, 1):
             t0 = time.perf_counter()
-            r = {"id": int(pid), **enrich(kakao, pos[pid]), "latency_s": 0}
+            r = {"id": int(pid), **enrich(msgs, pos[pid]), "latency_s": 0}
             r["latency_s"] = round(time.perf_counter() - t0, 2)
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
             f.flush()
@@ -116,12 +134,13 @@ def main():
     print(file=sys.stderr)
 
     extra = pd.DataFrame([cache[pid] for pid in picked["id"]])[["id", "keywords", "link_purpose", "ok"]]
+    passthrough = [c for c in ("text", "channel", "message_url") if c in picked]
     out = (done.drop(columns=["llm_ok", "latency_s"], errors="ignore")
-           .merge(picked[["id", "text"]], on="id").merge(extra, on="id").sort_values("id"))
-    out.to_csv(OUT, index=False, encoding="utf-8-sig")
-    print(f"{len(out)}건 → {OUT} | 핵심어 JSON 오류 {(~out.ok).sum()}건 | "
+           .merge(picked[["id", *passthrough]], on="id").merge(extra, on="id").sort_values("id"))
+    out.to_csv(out_path, index=False, encoding="utf-8-sig")
+    print(f"{len(out)}건 → {out_path} | 핵심어 JSON 오류 {(~out.ok).sum()}건 | "
           f"링크 있음 {out.location_url.notna().sum()}건 중 링크 목적 {out.link_purpose.notna().sum()}건")
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1] if len(sys.argv) > 1 else "kakao")
