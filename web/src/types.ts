@@ -12,6 +12,7 @@ export interface SearchResult {
   due_date: string | null; // YYYY-MM-DD
   key_info: string | null;
   snippet: string; // 원문 앞 120자
+  links: { url: string; label: string | null }[]; // 원문의 모든 링크 (대표 링크 location_url 포함)
   score: number;
 }
 

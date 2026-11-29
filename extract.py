@@ -65,6 +65,9 @@ def clean(df):
         df[c] = df[c].map(lambda v: None if v is None or str(v).strip().lower() in ("", "null", "none", "nan")
                           else str(v).strip())
     df.loc[~df["file_type"].isin(FILE_TYPES), "file_type"] = None
+    # 위치 힌트는 "URL 없이 말로 설명한 경로"인데, 링크가 여러 개인 공고에서 LLM이 URL을 넣은 적이 있음 (1건)
+    # → 링크는 화면에 따로 전부 보여 주므로 힌트에서는 뺌
+    df.loc[df["location_hint"].fillna("").str.contains("http"), "location_hint"] = None
     # LLM이 만든 마감일은 메시지 날짜 ~ 60일 뒤 범위만 인정 (작은 모델의 날짜 계산 실수 걸러냄)
     ts = pd.to_datetime(df["timestamp"]).dt.normalize()
     due = pd.to_datetime(df["due_date"], format="%Y-%m-%d", errors="coerce")
